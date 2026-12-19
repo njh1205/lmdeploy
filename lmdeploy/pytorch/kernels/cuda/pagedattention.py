@@ -613,12 +613,12 @@ def _reduce_split_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
-    if lse_ptr is not None:
-        # Empty DCP shards do not write split scratch. Never read it.
-        if tl.load(cache_seqlens_ptr + cur_batch // SEQ_LEN) <= 0:
-            tl.store(out_ptr + offs_dv * stride_od, 0.0, mask=mask_dv)
+    # Empty DCP shards do not write split scratch. Never read it.
+    if tl.load(cache_seqlens_ptr + cur_batch // SEQ_LEN) <= 0:
+        tl.store(out_ptr + offs_dv * stride_od, 0.0, mask=mask_dv)
+        if lse_ptr is not None:
             tl.store(lse_ptr + cur_batch * NUM_HEADS + cur_head, -float('inf'))
-            return
+        return
 
     m_k = tl.load(acc_ptr + offs_mi)
     l_k = tl.load(acc_ptr + offs_mi + 1)
@@ -626,7 +626,12 @@ def _reduce_split_kernel(
     acc_k = tl.load(acc_ptr + offs_acc, mask=mask_dv[None, :] & (m_k > -float('inf'))[:, None], other=0.0)
 
     m_max = tl.max(m_k, 0)
-    alpha = tl_exp2(m_k - m_max)
+    if sinks_ptr is not None:
+        sink = tl.load(sinks_ptr + cur_head).to(m_k.dtype)
+        sink2 = sink * tl_log2(math.e)
+        m_max = tl.maximum(m_max, sink2)
+    # all-masked splits leave m_k at -inf; keep their weight at 0 instead of exp2(-inf - -inf) = nan
+    alpha = tl.where(m_k > -float('inf'), tl_exp2(m_k - m_max), 0.0)
     acc_k = acc_k * alpha[:, None]
     l_k = l_k * alpha
 
@@ -634,8 +639,7 @@ def _reduce_split_kernel(
     l_sum = tl.sum(l_k, 0)
 
     if sinks_ptr is not None:
-        sink = tl.load(sinks_ptr + cur_head).to(l_sum.dtype)
-        l_sum = l_sum + tl.exp2(sink * tl_log2(math.e) - m_max)
+        l_sum = l_sum + tl.exp2(sink2 - m_max)
     if lse_ptr is not None:
         # Split accumulators use log2; the DCP merge consumes natural-log LSE.
         lse = (m_max + tl_log2(l_sum)) / tl_log2(math.e)
@@ -756,15 +760,18 @@ def _fused_reduce_hadamard_kernel(
                     other=0.0)
 
     m_max = tl.max(m_k, 0)
-    alpha = tl_exp2(m_k - m_max)
+    if sinks_ptr is not None:
+        sink = tl.load(sinks_ptr + cur_head).to(m_k.dtype)
+        sink2 = sink * tl_log2(math.e)
+        m_max = tl.maximum(m_max, sink2)
+    alpha = tl.where(m_k > -float('inf'), tl_exp2(m_k - m_max), 0.0)
     acc_k = acc_k * alpha[:, None]
     l_k = l_k * alpha
     acc = tl.sum(acc_k, 0)
     l_sum = tl.sum(l_k, 0)
 
     if sinks_ptr is not None:
-        sink = tl.load(sinks_ptr + cur_head).to(l_sum.dtype)
-        l_sum = l_sum + tl.exp2(sink * tl_log2(math.e) - m_max)
+        l_sum = l_sum + tl.exp2(sink2 - m_max)
 
     acc = acc / (l_sum + 1e-10)
 

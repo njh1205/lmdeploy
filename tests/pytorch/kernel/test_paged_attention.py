@@ -1172,3 +1172,118 @@ class TestPagedAttentionFP16vsQuant42(TestPagedAttentionBase):
         # Note: SNR is low due to scale differences between FP16 and quant42
         # (quant42 outputs in original domain after inverse rotation, but with different scale)
         # The important thing is that cosine similarity is high
+
+
+class TestPagedAttentionReduceEdgeCases:
+    """Regression tests for split-K reduction edge cases."""
+
+    def test_all_masked_splits_reduce_to_zero(self):
+        from lmdeploy.pytorch.kernels.cuda.pagedattention import _reduce_split_kernel
+
+        head_size_v, split_k = 64, 4
+        acc = torch.zeros((1, 1, split_k, head_size_v + 2), dtype=torch.float32, device='cuda')
+        acc[..., head_size_v] = float('-inf')
+        out = torch.empty((1, 1, head_size_v), dtype=torch.float32, device='cuda')
+        lse = torch.empty((1, 1), dtype=torch.float32, device='cuda')
+        cache_seqlens = torch.ones((1, ), dtype=torch.int32, device='cuda')
+        _reduce_split_kernel[(1, 1)](
+            acc,
+            out,
+            None,
+            lse,
+            cache_seqlens,
+            acc.stride(2),
+            acc.stride(0),
+            acc.stride(1),
+            acc.stride(3),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            head_size_v,
+            split_k,
+            head_size_v,
+            False,
+            1,
+            1,
+        )
+        torch.testing.assert_close(out, torch.zeros_like(out))
+        assert torch.isneginf(lse).all()
+
+    def test_empty_cache_row_without_lse(self):
+        from lmdeploy.pytorch.kernels.cuda.pagedattention import _reduce_split_kernel
+
+        head_size_v, split_k = 64, 4
+        acc = torch.full((1, 1, split_k, head_size_v + 2), float('nan'), dtype=torch.float32, device='cuda')
+        out = torch.empty((1, 1, head_size_v), dtype=torch.float32, device='cuda')
+        cache_seqlens = torch.zeros((1, ), dtype=torch.int32, device='cuda')
+        _reduce_split_kernel[(1, 1)](
+            acc,
+            out,
+            None,
+            None,
+            cache_seqlens,
+            acc.stride(2),
+            acc.stride(0),
+            acc.stride(1),
+            acc.stride(3),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            head_size_v,
+            split_k,
+            head_size_v,
+            False,
+            1,
+            1,
+        )
+        torch.testing.assert_close(out, torch.zeros_like(out))
+
+    def test_hadamard_reduce_all_masked_splits_reduce_to_zero(self):
+        from lmdeploy.pytorch.kernels.cuda.pagedattention import _fused_reduce_hadamard_kernel
+
+        head_size_v, split_k = 64, 4
+        acc = torch.zeros((1, 1, split_k, head_size_v + 2), dtype=torch.float32, device='cuda')
+        acc[..., head_size_v] = float('-inf')
+        out = torch.empty((1, 1, head_size_v), dtype=torch.float32, device='cuda')
+        _fused_reduce_hadamard_kernel[(1, 1)](
+            acc,
+            out,
+            None,
+            stride_ak=acc.stride(2),
+            stride_abs=acc.stride(0),
+            stride_ah=acc.stride(1),
+            stride_ad=acc.stride(3),
+            stride_obs=out.stride(0),
+            stride_oh=out.stride(1),
+            stride_od=out.stride(2),
+            head_size_v=head_size_v,
+            SPLIT_K=split_k,
+            BLOCK_DV=head_size_v,
+            LOG2_DV=6,
+            USE_PDL=False,
+            num_warps=2,
+            num_stages=1,
+        )
+        torch.testing.assert_close(out, torch.zeros_like(out))
+
+    def test_large_sink_lse(self):
+        from lmdeploy.pytorch.kernels.cuda import flash_attn_with_kvcache
+
+        torch.manual_seed(0)
+        num_heads, num_kv_heads, head_dim, block_size = 4, 2, 64, 16
+        q = torch.randn(1, num_heads, head_dim, dtype=torch.float16, device='cuda')
+        k_cache = torch.randn(1, block_size, num_kv_heads, head_dim, dtype=torch.float16, device='cuda')
+        v_cache = torch.randn(1, block_size, num_kv_heads, head_dim, dtype=torch.float16, device='cuda')
+        page_table = torch.zeros(1, 1, dtype=torch.int32, device='cuda')
+        cache_seqlens = torch.tensor([block_size], dtype=torch.int32, device='cuda')
+        sinks = torch.full((num_heads, ), 200.0, dtype=torch.float32, device='cuda')
+
+        out, lse = flash_attn_with_kvcache(q,
+                                           k_cache,
+                                           v_cache,
+                                           cache_seqlens=cache_seqlens,
+                                           page_table=page_table,
+                                           sinks=sinks,
+                                           return_lse=True)
+        torch.testing.assert_close(lse, sinks.expand_as(lse), atol=1e-3, rtol=1e-4)
+        torch.testing.assert_close(out, torch.zeros_like(out))
